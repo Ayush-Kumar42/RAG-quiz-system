@@ -16,6 +16,7 @@ from nltk.corpus import stopwords, wordnet
 from nltk.tokenize import TreebankWordTokenizer
 from nltk import pos_tag
 from nltk.stem import WordNetLemmatizer
+from rag import DoubtSolver, OllamaError
 
 # ==================== FLASK APP ====================
 app = Flask(__name__)
@@ -210,8 +211,8 @@ class AdaptiveQuizSystem:
         )[0][0]
         
         grade = self._get_grade(similarity)
-        is_mastered = similarity >= MASTERY_THRESHOLD
-        
+        is_mastered = bool(similarity >= MASTERY_THRESHOLD)  # numpy bool_ is not JSON serializable
+
         return {
             'question': question_data['question'],
             'ideal_answer': question_data['ideal_answer'],
@@ -337,6 +338,19 @@ class AdaptiveQuizSystem:
 # Initialize quiz system
 quiz_system = AdaptiveQuizSystem()
 
+# Initialize RAG doubt solver (the quiz still works if Ollama is down)
+doubt_solver = DoubtSolver(csv_path=ORIGINAL_CSV)
+try:
+    print(f"✓ RAG knowledge base ready ({doubt_solver.build_index()} Q&A pairs)")
+except OllamaError as e:
+    print(f"⚠ RAG doubt solver unavailable until Ollama is running: {e}")
+
+def start_new_question(question_data):
+    """Make question_data the active question and reset per-question doubt state."""
+    session['current_question'] = question_data
+    session['answered'] = False
+    session['doubt_history'] = []
+
 # ==================== PROGRESS MANAGEMENT ====================
 def get_progress_file(student_id):
     return os.path.join(PROGRESS_DIR, f"{student_id}_progress.json")
@@ -371,7 +385,9 @@ def save_progress(student_id, progress):
 # ==================== ROUTES ====================
 @app.route('/')
 def index():
-    return render_template('index.html')
+    if os.path.exists(os.path.join(app.root_path, 'templates', 'index.html')):
+        return render_template('index.html')
+    return get_template()
 
 @app.route('/api/start', methods=['POST'])
 def start_quiz():
@@ -387,9 +403,9 @@ def start_quiz():
     
     if not question_data:
         return jsonify({'error': 'No questions available'}), 400
-    
-    session['current_question'] = question_data
-    
+
+    start_new_question(question_data)
+
     return jsonify({
         'question': question_data['question'],
         'row_idx': question_data['row_idx'],
@@ -440,7 +456,8 @@ def submit_answer():
     })
     
     save_progress(student_id, progress)
-    
+    session['answered'] = True  # doubts may now reveal this question's answer
+
     # Calculate progress stats
     total_asked = len(set(progress['asked_questions']))
     total_mastered = len(set(progress['mastered_questions']))
@@ -487,9 +504,9 @@ def next_question():
     
     if not question_data:
         return jsonify({'completed': True, 'message': 'All questions completed!'})
-    
-    session['current_question'] = question_data
-    
+
+    start_new_question(question_data)
+
     response = {
         'question': question_data['question'],
         'row_idx': question_data['row_idx']
@@ -499,6 +516,35 @@ def next_question():
         response['similarity_to_previous'] = question_data['similarity']
     
     return jsonify(response)
+
+@app.route('/api/ask', methods=['POST'])
+def ask_doubt():
+    """Answer a student's doubt with RAG (retrieve Q&A pairs -> prompt -> local LLM)."""
+    data = request.json or {}
+    doubt = (data.get('doubt') or '').strip()
+    if not doubt:
+        return jsonify({'error': 'Doubt cannot be empty'}), 400
+    if len(doubt) > 1000:
+        return jsonify({'error': 'Please keep your doubt under 1000 characters'}), 400
+
+    current_question = session.get('current_question')
+    history = session.get('doubt_history', [])
+
+    try:
+        result = doubt_solver.answer(
+            doubt,
+            current_question=current_question,
+            answered=session.get('answered', False),
+            history=history,
+        )
+    except OllamaError as e:
+        return jsonify({'error': str(e)}), 503
+
+    # Flask sessions live in a ~4KB cookie, so keep the history short and trimmed.
+    history.append({'doubt': doubt[:300], 'answer': result['answer'][:600]})
+    session['doubt_history'] = history[-3:]
+
+    return jsonify(result)
 
 @app.route('/api/progress', methods=['GET'])
 def get_progress():
@@ -762,6 +808,110 @@ def get_template():
             flex-wrap: wrap;
             margin-top: 20px;
         }
+
+        /* Doubt (RAG) panel */
+        .doubt-header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 10px;
+            margin-bottom: 15px;
+        }
+
+        .doubt-header h2 {
+            color: #667eea;
+            font-size: 1.4em;
+        }
+
+        .mode-badge {
+            font-size: 0.85em;
+            padding: 6px 12px;
+            border-radius: 20px;
+            background: #fff3cd;
+            color: #856404;
+        }
+
+        .mode-badge.review {
+            background: #d4edda;
+            color: #155724;
+        }
+
+        .doubt-log {
+            max-height: 360px;
+            overflow-y: auto;
+            margin-bottom: 15px;
+        }
+
+        .doubt-log:empty::before {
+            content: "Stuck on a concept? Ask here. The tutor answers from the course material.";
+            color: #999;
+            font-style: italic;
+        }
+
+        .msg {
+            padding: 12px 15px;
+            border-radius: 10px;
+            margin-bottom: 10px;
+            line-height: 1.5;
+            white-space: pre-wrap;
+        }
+
+        .msg.student {
+            background: #eef0fc;
+            margin-left: 15%;
+        }
+
+        .msg.tutor {
+            background: #f8f9fa;
+            border-left: 4px solid #667eea;
+            margin-right: 15%;
+        }
+
+        .msg.error {
+            background: #f8d7da;
+            color: #721c24;
+        }
+
+        .msg details {
+            margin-top: 10px;
+            font-size: 0.85em;
+            color: #555;
+            white-space: normal;
+        }
+
+        .msg summary {
+            cursor: pointer;
+            color: #667eea;
+        }
+
+        .msg details li {
+            margin: 6px 0 0 18px;
+        }
+
+        .doubt-input-row {
+            display: flex;
+            gap: 10px;
+            align-items: stretch;
+        }
+
+        .doubt-input-row input {
+            flex: 1;
+            padding: 12px;
+            border: 2px solid #e0e0e0;
+            border-radius: 10px;
+            font-size: 1em;
+            font-family: inherit;
+        }
+
+        .doubt-input-row input:focus {
+            outline: none;
+            border-color: #667eea;
+        }
+
+        .doubt-input-row .button {
+            margin: 0;
+        }
     </style>
 </head>
 <body>
@@ -797,7 +947,21 @@ def get_template():
                     <button class="button button-secondary" onclick="showProgress()">View Progress</button>
                 </div>
             </div>
-            
+
+            <!-- Doubt Panel (RAG) -->
+            <div id="doubtCard" class="card">
+                <div class="doubt-header">
+                    <h2>💬 Ask a Doubt</h2>
+                    <span id="doubtMode" class="mode-badge">Hint mode: the answer stays hidden until you submit</span>
+                </div>
+                <div id="doubtLog" class="doubt-log"></div>
+                <div class="doubt-input-row">
+                    <input type="text" id="doubtInput" maxlength="1000"
+                           placeholder="e.g. What is the difference between mass and weight?">
+                    <button id="askButton" class="button" onclick="askDoubt()">Ask</button>
+                </div>
+            </div>
+
             <!-- Evaluation Results -->
             <div id="evaluationCard" class="card hidden">
                 <h2 style="text-align: center; color: #667eea; margin-bottom: 20px;">📊 Evaluation Results</h2>
@@ -868,7 +1032,89 @@ def get_template():
     
     <script>
         let currentProgress = null;
-        
+
+        // ---------- Doubt panel (RAG) ----------
+        function setDoubtMode(answered) {
+            const badge = document.getElementById('doubtMode');
+            if (answered) {
+                badge.textContent = 'Review mode: the tutor can explain this answer fully';
+                badge.classList.add('review');
+            } else {
+                badge.textContent = 'Hint mode: the answer stays hidden until you submit';
+                badge.classList.remove('review');
+            }
+        }
+
+        function resetDoubts() {
+            document.getElementById('doubtLog').innerHTML = '';
+            document.getElementById('doubtInput').value = '';
+            setDoubtMode(false);
+        }
+
+        function addMessage(role, text) {
+            const log = document.getElementById('doubtLog');
+            const div = document.createElement('div');
+            div.className = 'msg ' + role;
+            div.textContent = text;
+            log.appendChild(div);
+            log.scrollTop = log.scrollHeight;
+            return div;
+        }
+
+        function addSources(msgDiv, sources) {
+            if (!sources || sources.length === 0) return;
+            const details = document.createElement('details');
+            const summary = document.createElement('summary');
+            summary.textContent = `Sources (${sources.length})`;
+            details.appendChild(summary);
+            const list = document.createElement('ol');
+            sources.forEach(s => {
+                const li = document.createElement('li');
+                li.textContent = `${s.question} (relevance ${(s.relevance * 100).toFixed(0)}%)`;
+                list.appendChild(li);
+            });
+            details.appendChild(list);
+            msgDiv.appendChild(details);
+        }
+
+        async function askDoubt() {
+            const input = document.getElementById('doubtInput');
+            const button = document.getElementById('askButton');
+            const doubt = input.value.trim();
+            if (!doubt) return;
+
+            addMessage('student', doubt);
+            input.value = '';
+            button.disabled = true;
+            input.disabled = true;
+            const pending = addMessage('tutor', 'Thinking…');
+
+            try {
+                const response = await fetch('/api/ask', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ doubt: doubt })
+                });
+                const data = await response.json();
+
+                if (data.error) {
+                    pending.className = 'msg error';
+                    pending.textContent = data.error;
+                } else {
+                    pending.textContent = data.answer;
+                    addSources(pending, data.sources);
+                }
+            } catch (error) {
+                console.error('Error:', error);
+                pending.className = 'msg error';
+                pending.textContent = 'Failed to reach the tutor. Is the server running?';
+            } finally {
+                button.disabled = false;
+                input.disabled = false;
+                input.focus();
+            }
+        }
+
         // Start Quiz
         async function startQuiz() {
             const studentId = document.getElementById('studentId').value.trim();
@@ -896,7 +1142,9 @@ def get_template():
                 
                 document.getElementById('questionText').textContent = data.question;
                 document.getElementById('answerInput').value = '';
-                
+                document.getElementById('answerInput').disabled = false;
+                resetDoubts();
+
                 hideLoading();
                 showScreen('quizScreen');
                 document.getElementById('evaluationCard').classList.add('hidden');
@@ -982,6 +1230,7 @@ def get_template():
             
             document.getElementById('evaluationCard').classList.remove('hidden');
             document.getElementById('answerInput').disabled = true;
+            setDoubtMode(true);
         }
         
         // Next Question
@@ -1007,7 +1256,8 @@ def get_template():
                 document.getElementById('answerInput').value = '';
                 document.getElementById('answerInput').disabled = false;
                 document.getElementById('evaluationCard').classList.add('hidden');
-                
+                resetDoubts();
+
                 if (data.similarity_to_previous) {
                     const sim = (data.similarity_to_previous * 100).toFixed(1);
                     document.getElementById('questionText').textContent += 
@@ -1115,7 +1365,14 @@ def get_template():
         document.addEventListener('DOMContentLoaded', function() {
             const answerInput = document.getElementById('answerInput');
             const studentIdInput = document.getElementById('studentId');
-            
+            const doubtInput = document.getElementById('doubtInput');
+
+            doubtInput.addEventListener('keydown', function(e) {
+                if (e.key === 'Enter') {
+                    askDoubt();
+                }
+            });
+
             if (answerInput) {
                 answerInput.addEventListener('keydown', function(e) {
                     if (e.key === 'Enter' && e.ctrlKey) {
@@ -1147,5 +1404,7 @@ if __name__ == '__main__':
     print("💾 Student progress saved in:", PROGRESS_DIR)
     print("\nPress Ctrl+C to stop the server")
     print("="*70 + "\n")
+    # debug=False: the debug reloader would load SciBERT twice
+    app.run(host='127.0.0.1', port=5000, debug=False)
     
     app.run(debug=True, host='0.0.0.0', port=5000)
